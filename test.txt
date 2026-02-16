@@ -1,1 +1,61 @@
-test
+/*
+Purpose: This procedure return pending queue items from Process Queue for specified load.
+Parameter: Load Id
+Code:
+    Get Non-Dependent queue records.
+    Get Dependent Queue Item records
+    Return dataset combining above two.
+*/
+CREATE PROCEDURE [run].[GetPendingItems] (@LoadID uniqueidentifier)
+AS
+BEGIN
+
+SELECT LoadID,ProcessID,QueueID,ParentQueueID,ADFExecutionID,ProcessType,ProcessSubType,ProcessTarget,
+[Contract],Config,NotebookName,NotebookRunURL,ProcessPartition,ProcessStatus,ExtractPath,TriggerQueueID
+FROM
+(
+    -- Dependent processes: return only when ALL dependencies are satisfied.
+    -- The double-NOT-EXISTS pattern implements universal quantification:
+    -- "there is no dependency that is unsatisfied."
+    SELECT base.QueueID,base.LoadID,base.ProcessID,base.ParentQueueID,base.ADFExecutionID,base.ProcessType,base.ProcessSubType,base.ProcessTarget,
+    base.Contract,base.Config,base.NotebookName,base.NotebookRunURL,base.ProcessPartition,base.ProcessStatus,base.ExtractPath,base.TriggerQueueID
+    FROM run.processqueue AS base
+    WHERE base.LoadID = @LoadID
+      AND base.ProcessStatus = 'PENDING'
+      -- Ensure this process actually has dependencies (avoids overlap with root-process query below)
+      AND EXISTS (
+          SELECT 1
+          FROM config.ProcessDAG AS chk
+          WHERE chk.ProcessID = base.ProcessID
+            AND chk.DependentOnProcessID IS NOT NULL
+      )
+      -- Ensure no unsatisfied dependency exists
+      AND NOT EXISTS (
+          SELECT 1
+          FROM config.ProcessDAG AS dep
+          WHERE dep.ProcessID = base.ProcessID
+            AND dep.DependentOnProcessID IS NOT NULL
+            AND NOT EXISTS (
+                SELECT 1
+                FROM run.processqueue AS dpn
+                WHERE dpn.LoadID = @LoadID
+                  AND dpn.ProcessID = dep.DependentOnProcessID
+                  AND dpn.ProcessStatus = dep.DependencyType
+            )
+      )
+
+    UNION ALL
+
+    -- Root processes: no dependencies (DependentOnProcessID IS NULL or no ProcessDAG entry)
+    SELECT base.QueueID,base.LoadID,base.ProcessID,base.ParentQueueID,base.ADFExecutionID,base.ProcessType,base.ProcessSubType,base.ProcessTarget,
+    base.Contract,base.Config,base.NotebookName,base.NotebookRunURL,base.ProcessPartition,base.ProcessStatus,base.ExtractPath,base.TriggerQueueID
+    FROM run.processqueue  as base
+    LEFT JOIN config.ProcessDAG as map ON map.processid=base.processid
+    WHERE map.DependentOnProcessID IS NULL
+    AND base.LoadID=@LoadID
+    AND base.ProcessStatus='PENDING'
+) INQ
+ORDER BY QueueID
+
+END
+GO
